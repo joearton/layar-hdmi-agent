@@ -80,7 +80,10 @@ class AgentWindow:
         top = tk.Frame(self.root, bg=GROUND)
         top.pack(fill="x", pady=(18, 4), **pad)
         self._label(top, "Layar HDMI Agent", 15, weight="bold").pack(anchor="w")
-        self._label(top, "Touch control for the Layar HDMI app", 9, MUTED).pack(anchor="w")
+        subtitle = f"Touch control for the Layar HDMI app  ·  v{core.VERSION}"
+        if self.args.dry_run:
+            subtitle += "  ·  DRY RUN (touches are not injected)"
+        self._label(top, subtitle, 9, MUTED).pack(anchor="w")
 
         card = tk.Frame(self.root, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
         card.pack(fill="x", pady=12, **pad)
@@ -117,7 +120,7 @@ class AgentWindow:
 
         buttons = tk.Frame(self.root, bg=GROUND)
         buttons.pack(fill="x", pady=(18, 6), **pad)
-        self._button(buttons, "Quit", self.quit).pack(side="right")
+        self._button(buttons, "Quit", self.confirm_quit).pack(side="right")
         self.hide_button = self._button(buttons, "Hide to tray", self.hide)
         self._button(buttons, "New PIN", self.new_pin).pack(side="left")
         self._button(buttons, "About", self.about).pack(side="left", padx=(8, 0))
@@ -203,8 +206,8 @@ class AgentWindow:
                 elif kind == "show":
                     self.show()
                 elif kind == "quit":
-                    self.quit()
-                    return
+                    if self.confirm_quit():
+                        return
         except queue.Empty:
             pass
         self.root.after(200, self._drain)
@@ -233,7 +236,7 @@ class AgentWindow:
             10, TEXT, wraplength=340, justify="left",
         ).pack(anchor="w")
         self._label(body, "DEVELOPER", 8, MUTED, MONO).pack(anchor="w", pady=(14, 0))
-        self._label(body, "Artonlabs", 10).pack(anchor="w")
+        self._label(body, "ArtonLabs", 10).pack(anchor="w")
         for text, url in (
             ("www.artonlabs.com", "https://www.artonlabs.com"),
             ("Layar HDMI", "https://www.artonlabs.com/layar"),
@@ -281,7 +284,20 @@ class AgentWindow:
         if self.tray is not None:
             self.hide()
         else:
-            self.quit()
+            self.confirm_quit()
+
+    def confirm_quit(self):
+        """Quit after a confirmation when a phone is using touch control right now."""
+        if self.agent is not None and self.agent.client is not None:
+            self.show()
+            if not messagebox.askyesno(
+                "Quit Layar HDMI Agent",
+                "A phone is connected. Quit anyway? Touch control stops until you start the agent again.",
+                parent=self.root,
+            ):
+                return False
+        self.quit()
+        return True
 
     def quit(self):
         if self.loop is not None and self.loop.is_running():

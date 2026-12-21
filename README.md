@@ -66,7 +66,7 @@ python3 pc-agent/layar_agent.py
 ```
 
 The agent prints a 6-digit **PIN**. Enter it once on the phone: open
-**Settings › Kontrol sentuh PC** and pick the PC from the list, or type its IP
+**Settings › PC touch** and pick the PC from the list, or type its IP
 address. The PIN is stored in `~/.config/layar-agent/pin`; delete that
 file to generate a new one.
 
@@ -83,11 +83,25 @@ The touches must land on the monitor that is connected to the capture card.
 - **GNOME / KDE:** map the touchscreen named "Layar HDMI Touch" to that
   monitor in the desktop's touchscreen settings.
 
+## Test without touching anything
+
+```sh
+python3 pc-agent/layar_agent.py --dry-run --no-gui
+```
+
+prints every touch the phone sends (`[touch] down/move/up`) instead of
+injecting it, so you can check pairing and the network first.
+`--version` prints the agent version. The app shows the agent's version under
+**Settings › PC touch** and says when a newer agent is available.
+
 ## Security
 
 - Only a phone that knows the PIN can send touches.
 - A wrong PIN closes the connection, and each attempt is slowed down to make
-  guessing harder.
+  guessing harder. After 10 wrong PINs in a minute every attempt is refused
+  for a minute.
+- If the phone goes silent for 20 seconds (Wi-Fi lost), every finger is lifted
+  so nothing stays pressed on the PC.
 - Stop the agent (Ctrl+C) when you are not using it.
 
 ## License

@@ -14,14 +14,20 @@ to /dev/uinput; see README.md).
 Protocol: TCP, one JSON object per line.
   phone -> agent  {"t":"hello","pin":"123456","app":1}
                   {"t":"touch","p":[{"id":0,"x":0.5,"y":0.25}, ...]}  # all pointers currently down
-  agent -> phone  {"t":"welcome","name":"host","output":"HDMI-A-2"} | {"t":"error","msg":"..."}
+                  {"t":"ping"}                                         # every 5 s when idle
+  agent -> phone  {"t":"welcome","name":"host","output":"HDMI-A-2","version":"1.2.0","proto":1}
+                  | {"t":"error","msg":"..."} | {"t":"pong"}
+UDP beacon (port 47801, every second):
+                  {"service":"hdmi-monitor-agent","name":"host","port":47800,"v":1,"version":"1.2.0"}
 Coordinates are normalized (0..1) within the captured picture. A touch
 message lists every finger currently down; an empty list lifts all fingers.
+"version" (1.2.0+) lets the app tell the user when the agent is out of date.
 """
 
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -36,7 +42,8 @@ WINDOWS = sys.platform == "win32"
 if not WINDOWS:
     import fcntl
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
+PROTOCOL = 1
 PORT = 47800
 BEACON_PORT = 47801
 DEVICE_NAME = "Layar HDMI Touch"
@@ -45,6 +52,12 @@ CONFIG_DIR = (os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "
 COSMIC_INPUT_DEVICES = os.path.expanduser("~/.config/cosmic/com.system76.CosmicComp/v1/input_devices")
 MAX_SLOTS = 10
 ABS_MAX = 32767
+# The phone pings every 5 s when it has nothing else to send. Silence for this
+# long means the link is dead (Wi-Fi dropped without a TCP reset): lift every
+# finger instead of leaving one pressed on the PC.
+IDLE_TIMEOUT_S = 20
+HELLO_TIMEOUT_S = 30
+MAX_PIN_FAILURES = 10  # per minute, from any address
 
 # --- Linux: uinput ---------------------------------------------------------------------
 
@@ -239,6 +252,50 @@ def load_pin(new=False):
 
 # --- network ----------------------------------------------------------------------------
 
+def parse_pointers(raw):
+    """[(id, x, y)] from a touch message, skipping malformed or non-finite points."""
+    pointers = []
+    if not isinstance(raw, list):
+        return pointers
+    for p in raw[:MAX_SLOTS * 2]:
+        try:
+            pid, x, y = int(p["id"]), float(p["x"]), float(p["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            pointers.append((pid, x, y))
+    return pointers
+
+
+class DryRunTouch:
+    """--dry-run: logs touches instead of injecting them (test pairing safely)."""
+
+    def __init__(self):
+        self.down = {}
+
+    def update(self, pointers):
+        now = {pid: (x, y) for pid, x, y in pointers}
+        for pid in now.keys() - self.down.keys():
+            print(f"[touch] down  id={pid} x={now[pid][0]:.3f} y={now[pid][1]:.3f}")
+        for pid in self.down.keys() - now.keys():
+            print(f"[touch] up    id={pid}")
+        moved = [pid for pid in now.keys() & self.down.keys() if now[pid] != self.down[pid]]
+        if moved:
+            print("[touch] move  " + " ".join(f"id={pid} x={now[pid][0]:.3f} y={now[pid][1]:.3f}" for pid in sorted(moved)))
+        self.down = now
+        sys.stdout.flush()
+
+    def release_all(self):
+        if self.down:
+            self.update([])
+
+    def set_monitor(self, monitor):
+        pass
+
+    def close(self):
+        self.release_all()
+
+
 class Agent:
     def __init__(self, touch, pin, output_name):
         self.touch = touch
@@ -247,24 +304,36 @@ class Agent:
         # Called from the network thread: ("connected" | "disconnected" | "wrong_pin", peer IP).
         self.on_event = lambda kind, detail: None
         self.client = None
+        self.frames = 0  # touch frames received (shown by --dry-run and the window)
+        self.failures = []  # monotonic times of recent wrong PINs
 
     async def handle(self, reader, writer):
         peer = writer.get_extra_info("peername")
         authed = False
         try:
             while True:
-                line = await asyncio.wait_for(reader.readline(), timeout=30 if not authed else None)
+                line = await asyncio.wait_for(reader.readline(), timeout=IDLE_TIMEOUT_S if authed else HELLO_TIMEOUT_S)
                 if not line:
                     break
                 try:
                     msg = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 kind = msg.get("t")
                 if kind == "hello":
-                    if not secrets.compare_digest(str(msg.get("pin", "")), self.pin):
+                    now = time.monotonic()
+                    self.failures = [t for t in self.failures if now - t < 60]
+                    if len(self.failures) >= MAX_PIN_FAILURES:
+                        # Parallel guessing: refuse every PIN for a minute after many misses.
+                        writer.write(b'{"t":"error","msg":"Too many failed attempts; try again in a minute"}\n')
+                        await writer.drain()
+                        break
+                    if not secrets.compare_digest(str(msg.get("pin", "")).encode(), self.pin.encode()):
                         writer.write(b'{"t":"error","msg":"Wrong PIN"}\n')
                         await writer.drain()
+                        self.failures.append(now)
                         print(f"[agent] wrong PIN from {peer[0]}")
                         self.on_event("wrong_pin", peer[0])
                         await asyncio.sleep(1)  # slow down guessing
@@ -278,16 +347,21 @@ class Agent:
                     self.client = writer
                     print(f"[agent] phone connected from {peer[0]}")
                     self.on_event("connected", peer[0])
-                    welcome = {"t": "welcome", "name": socket.gethostname(), "output": self.output_name}
+                    welcome = {"t": "welcome", "name": socket.gethostname(), "version": VERSION, "proto": PROTOCOL}
+                    if self.output_name:  # apps up to 1.0.2 show a JSON null as "null"
+                        welcome["output"] = self.output_name
                     writer.write((json.dumps(welcome) + "\n").encode())
                     await writer.drain()
                 elif kind == "touch" and authed:
-                    pointers = [(int(p["id"]), float(p["x"]), float(p["y"])) for p in msg.get("p", [])]
-                    self.touch.update(pointers)
+                    self.touch.update(parse_pointers(msg.get("p")))
+                    self.frames += 1
                 elif kind == "ping" and authed:
                     writer.write(b'{"t":"pong"}\n')
                     await writer.drain()
-        except (asyncio.TimeoutError, ConnectionError, KeyError, TypeError, ValueError):
+        except asyncio.TimeoutError:
+            if authed:
+                print(f"[agent] phone {peer[0]} went silent for {IDLE_TIMEOUT_S} s; releasing touches")
+        except (ConnectionError, OSError, ValueError):  # ValueError: an over-long line
             pass
         finally:
             if self.client is writer:
@@ -303,11 +377,16 @@ async def beacon(name):
     """Broadcast our presence so the phone can find us without typing an IP."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    payload = json.dumps({"service": "hdmi-monitor-agent", "name": name, "port": PORT, "v": 1}).encode()
+    payload = json.dumps({"service": "hdmi-monitor-agent", "name": name, "port": PORT, "v": PROTOCOL,
+                          "version": VERSION}).encode()
+    targets, refreshed = [], 0.0
     while True:
         # Limited broadcast is often filtered by phones/routers; the subnet's
         # directed broadcast (e.g. 192.168.1.255) gets through more often.
-        for target in ["255.255.255.255", *directed_broadcasts()]:
+        # Networks rarely change, so re-read them every 30 s, not every second.
+        if time.monotonic() - refreshed > 30:
+            targets, refreshed = ["255.255.255.255", *directed_broadcasts()], time.monotonic()
+        for target in targets:
             try:
                 sock.sendto(payload, (target, BEACON_PORT))
             except OSError:
@@ -371,11 +450,17 @@ def parse_args():
                                      "or a monitor number from the list (Windows); auto-detected when possible")
     ap.add_argument("--no-map", action="store_true", help="Linux: don't touch the desktop's input-mapping config")
     ap.add_argument("--no-gui", action="store_true", help="run in the terminal without the status window")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="don't inject touches; print them (tests pairing and the network without touching the PC)")
+    ap.add_argument("--version", action="version", version=f"Layar HDMI agent {VERSION}")
     ap.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)  # CI: imports and monitor list
     return ap.parse_args()
 
 
 def open_touch(args):
+    if args.dry_run:
+        print("[agent] dry run: touches are printed, not injected")
+        return DryRunTouch(), None
     return open_windows(args) if WINDOWS else open_linux(args)
 
 
@@ -385,7 +470,7 @@ async def serve(agent):
         server = await asyncio.start_server(agent.handle, "0.0.0.0", PORT)
     except OSError as e:
         raise AgentError(f"Port {PORT} is busy; is the agent already running? ({e.strerror})") from e
-    print(f"[agent] listening on port {PORT}.  PIN: {agent.pin}")
+    print(f"[agent] Layar HDMI agent {VERSION} listening on port {PORT}.  PIN: {agent.pin}")
     async with server:
         await asyncio.gather(server.serve_forever(), beacon(socket.gethostname()))
 
